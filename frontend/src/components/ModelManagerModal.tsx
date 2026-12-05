@@ -1,6 +1,5 @@
 import { useEffect, useState, useCallback } from "react";
 import Modal from "./Modal";
-import { apiBase } from "../hooks/useApi";
 
 const PRESET_LABELS: Record<string, string> = {
   "yolo26n.pt": "yolo26n (nano · 가장 빠름)",
@@ -46,7 +45,7 @@ function ModelManagerModal({
   const fetchModels = useCallback(async () => {
     try {
       const r = await fetch(
-        `${apiBase()}/api/inference/models?engine=${encodeURIComponent(engine)}`
+        `/api/inference/models?engine=${encodeURIComponent(engine)}`
       );
       const data: ModelInfo[] = await r.json();
       setModels(data);

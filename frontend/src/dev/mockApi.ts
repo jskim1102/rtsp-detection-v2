@@ -23,8 +23,8 @@ const engines: EngineSpec[] = [
   {
     id: "rfdetr",
     label: "RF-DETR",
-    presets: ["rfdetr-base"],
-    default: "rfdetr-base",
+    presets: ["rf-detr-base.pth"],
+    default: "rf-detr-base.pth",
     closed_set_coco: true,
     prompt: false,
   },
@@ -45,6 +45,7 @@ const cameras = [
     rtsp_url: "rtsp://demo.local/front-door",
     stream_key: "rtsp_detection_v2__ipcam-demo-1",
     created_at: "2026-08-18T00:00:00Z",
+    version: 1,
   },
   {
     id: 2,
@@ -52,6 +53,7 @@ const cameras = [
     rtsp_url: "rtsp://demo.local/parking",
     stream_key: "rtsp_detection_v2__ipcam-demo-2",
     created_at: "2026-08-18T00:00:00Z",
+    version: 1,
   },
 ];
 
@@ -155,9 +157,6 @@ async function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
     if (method === "POST") return json(cameras[0], 201);
   }
 
-  const statsMatch = path.match(/^\/api\/ipcams\/([^/]+)\/stats$/);
-  if (statsMatch && method === "GET") return json({ active: true, readers: 1 });
-
   const inferenceMatch = path.match(/^\/api\/ipcams\/([^/]+)\/inference$/);
   if (inferenceMatch) {
     const streamKey = decodeURIComponent(inferenceMatch[1]);
@@ -175,8 +174,16 @@ async function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
     return json(state);
   }
 
-  if (/^\/api\/ipcams\/\d+$/.test(path) && (method === "PUT" || method === "DELETE")) {
-    return method === "DELETE" ? new Response(null, { status: 204 }) : json(cameras[0]);
+  const cameraMatch = path.match(/^\/api\/ipcams\/(\d+)$/);
+  if (cameraMatch && (method === "PUT" || method === "DELETE")) {
+    if (method === "DELETE") return new Response(null, { status: 204 });
+    // 수정은 version 이 맞을 때만 — backend 와 같게 어긋나면 409.
+    const camera = cameras.find((candidate) => candidate.id === Number(cameraMatch[1])) ?? cameras[0];
+    if (body.version !== camera.version) return json({ detail: "다른 곳에서 먼저 수정되었습니다." }, 409);
+    if (typeof body.name === "string") camera.name = body.name;
+    if (typeof body.rtsp_url === "string") camera.rtsp_url = body.rtsp_url;
+    camera.version += 1;
+    return json(camera);
   }
 
   return originalFetch(input, init);
@@ -219,9 +226,35 @@ class MockWebSocket {
   }
 }
 
+// 카메라 상태 SSE(/api/ipcams/events) 흉내 — snapshot 한 번에 모든 카메라가 켜진 상태로 보인다.
+class MockEventSource {
+  static readonly CLOSED = 2;
+  readyState = 1;
+  onerror: (() => void) | null = null;
+  private listeners = new Map<string, Array<(event: MessageEvent<string>) => void>>();
+
+  constructor(_url: string | URL) {
+    window.setTimeout(() => {
+      const snapshot = Object.fromEntries(cameras.map((camera) => [camera.stream_key, { active: true, readers: 1 }]));
+      for (const listener of this.listeners.get("snapshot") ?? []) {
+        listener(new MessageEvent("snapshot", { data: JSON.stringify(snapshot) }));
+      }
+    }, 0);
+  }
+
+  addEventListener(type: string, listener: (event: MessageEvent<string>) => void) {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+  }
+
+  close() {
+    this.readyState = MockEventSource.CLOSED;
+  }
+}
+
 export function installMockApi(): void {
   if (!isMockApiEnabled() || installed) return;
   installed = true;
   window.fetch = mockFetch;
   window.WebSocket = MockWebSocket as unknown as typeof WebSocket;
+  window.EventSource = MockEventSource as unknown as typeof EventSource;
 }

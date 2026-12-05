@@ -1,7 +1,6 @@
 import { useEffect, useState, useMemo } from "react";
 import Modal from "./Modal";
 import { resolveClassColor } from "../utils/colors";
-import { apiBase } from "../hooks/useApi";
 
 /**
  * 카메라별 — 선택된 각 모델의 conf, 활성 클래스, 클래스별 bbox 색상 통합 설정 모달.
@@ -62,7 +61,7 @@ function ModelSettingsModal({
     if (classesByModel[expanded]) return;
     let cancelled = false;
     setLoadingModel(expanded);
-    fetch(`${apiBase()}/api/inference/models/${encodeURIComponent(expanded)}/classes`)
+    fetch(`/api/inference/models/${encodeURIComponent(expanded)}/classes`)
       .then(async (r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return (await r.json()) as ClassInfo[];

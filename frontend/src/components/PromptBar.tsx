@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef } from "react";
-import { apiBase } from "../hooks/useApi";
 
 interface Props {
   value: string;
@@ -12,7 +11,7 @@ export default function PromptBar({ value, onChange, disabled = false }: Props) 
   const timerRef = useRef<number | null>(null);
 
   const submit = useCallback(async (prompt: string) => {
-    const response = await fetch(`${apiBase()}/api/inference/config`, {
+    const response = await fetch(`/api/inference/config`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ prompt }),

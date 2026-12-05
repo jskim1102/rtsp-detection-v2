@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import CamerasPage from "./pages/CamerasPage";
 import EngineTabs, { type EngineSpec } from "./components/EngineTabs";
 import { useEngineTab } from "./hooks/useEngineTab";
-import { apiBase } from "./hooks/useApi";
 
 export default function App() {
   const { engine, setEngine } = useEngineTab();
@@ -14,7 +13,7 @@ export default function App() {
   useEffect(() => {
     if (requestedEnginesRef.current) return;
     requestedEnginesRef.current = true;
-    fetch(`${apiBase()}/api/inference/engines`)
+    fetch(`/api/inference/engines`)
       .then(async (response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return (await response.json()) as EngineSpec[];
@@ -28,7 +27,7 @@ export default function App() {
   useEffect(() => {
     if (!spec || syncedEngineRef.current === engine) return;
     syncedEngineRef.current = engine;
-    fetch(`${apiBase()}/api/inference/config`, {
+    fetch(`/api/inference/config`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ engine }),

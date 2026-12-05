@@ -14,7 +14,7 @@ test("비밀번호만 바꾼 수정도 그 셀을 다시 붙인다 — 저장 �
   assert.match(grid, /key=\{`\$\{cam\.id\}-\$\{epochs\?\.\[cam\.id\] \?\? 0\}`\}/);
   assert.match(page, /epochs=\{playerEpoch\}/);
   assert.match(page, /const urlChanged = rtspUrl !== editCam\.rtsp_url;/);
-  const saved = page.indexOf('if (!resp.ok) return "카메라 수정에 실패했습니다.";');
+  const saved = page.indexOf('return await errorDetail(resp, "카메라 수정에 실패했습니다.");');
   const bump = page.indexOf("if (urlChanged) {");
   assert.ok(saved !== -1 && bump > saved, "epoch 는 저장이 성공한 뒤에만 올린다");
 });
