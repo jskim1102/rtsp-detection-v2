@@ -50,7 +50,7 @@ function GridCell({
   //   ON 으로 토글하면 그때 WS 가 열려 start_capture 가 RTSP 를 cold open(카메라당 수 초)
   //   한 뒤 bbox 가 뜬다 — 수용한 트레이드오프다. 이전의 always-warm 방식은 최대 16대 카메라에서
   //   OFF 상태에서도 CPU/네트워크를 낭비했다.
-  const { items, frameW, frameH, captureTs, detFps } = useDetectionWs(cam.stream_key, inferenceOn);
+  const { items, frameW, frameH, captureTs, detFps, status } = useDetectionWs(cam.stream_key, inferenceOn);
   const mockMode = isMockApiEnabled();
   // det fps 를 상위로 보고 — 렌더 중 setState 금지이므로 effect 에서.
   useEffect(() => {
@@ -77,6 +77,7 @@ function GridCell({
         fallbackSize={mockMode ? MOCK_FRAME_SIZE : undefined}
         settings={settings}
       />
+      {inferenceOn && status && <span className="inference-status" role="status">{status}</span>}
     </div>
   );
 }

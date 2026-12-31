@@ -286,3 +286,18 @@ def test_per_camera_inference_response_shape_is_unchanged(monkeypatch) -> None:
         "conf_threshold": 0.4,
         "models": ["yolo26n.pt"],
     }
+
+
+def test_camera_rejects_previous_engine_model_before_enabling(monkeypatch) -> None:
+    manager = StreamManager()
+    manager.set_engine("rfdetr")
+    monkeypatch.setattr(ipcam, "stream_manager", manager)
+    app = FastAPI()
+    app.include_router(ipcam.router)
+    client = TestClient(app)
+    url = "/api/ipcams/demo/inference"
+    before = client.put(url, json={"enabled": False, "models": ["rf-detr-base.pth"]})
+    assert before.status_code == 200
+    failed = client.put(url, json={"enabled": True, "models": ["yolo26m.pt"]})
+    assert failed.status_code == 400
+    assert client.get(url).json() == before.json()

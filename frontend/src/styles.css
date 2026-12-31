@@ -289,6 +289,18 @@ input {
   background: #e5e7eb;
 }
 
+.inference-status {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  padding: 5px 9px;
+  border-radius: 4px;
+  color: white;
+  background: rgb(0 0 0 / 75%);
+  font-size: 13px;
+  pointer-events: none;
+}
+
 .grid-cell-nosignal {
   position: relative;
   font-size: 12px;

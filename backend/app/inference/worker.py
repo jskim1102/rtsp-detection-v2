@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import multiprocessing as mp
 import os
+import platform
 import queue
 import threading
 import time
@@ -148,16 +149,19 @@ class _ModelLane:
         batch_max: int,
         batch_timeout_sec: float,
         min_imgsz: int,
+        gpu=None,
         initial_control: ControlMessage | None = None,
     ) -> None:
         self.engine = engine
         self.model_name = model_name
         self.device = device
         self._ctx = ctx
+        self._gpu = gpu
         self._batch_max = max(1, int(batch_max))
         self._batch_timeout_sec = max(0.0, float(batch_timeout_sec))
         self._min_imgsz = max(32, int(min_imgsz))
         self._initial_control = initial_control
+        self._ready = None
         self._pending_lock = threading.Lock()
         self._pending: OrderedDict[str, FrameRequest] = OrderedDict()
         self.in_q = None
@@ -171,6 +175,7 @@ class _ModelLane:
         self.in_q = self._ctx.Queue(maxsize=max(self._batch_max * 2, self._batch_max + 1))
         self.out_q = self._ctx.Queue(maxsize=max(self._batch_max * 4, 16))
         self._stop_event = self._ctx.Event()
+        self._ready = self._ctx.Event()
         self._proc = self._ctx.Process(
             target=_model_worker_main,
             args=(
@@ -183,11 +188,19 @@ class _ModelLane:
                 self._batch_max,
                 self._batch_timeout_sec,
                 self._min_imgsz,
+                self._ready,
+                self._gpu.add(self) if self._gpu else None,
             ),
             daemon=True,
             name=f"inference-{self.engine}-{self.model_name.rsplit('.', 1)[0]}",
         )
-        self._proc.start()
+        try:
+            self._proc.start()
+        except Exception:
+            if self._gpu:
+                self._gpu.discard(self)
+            self._proc = None
+            raise
         initial_control = getattr(self, "_initial_control", None)
         if initial_control is not None and not self.send_control(initial_control):
             logger.warning(
@@ -221,6 +234,8 @@ class _ModelLane:
             logger.warning("Model worker did not exit gracefully: %s", self.model_name)
             self._proc.terminate()
             self._proc.join(timeout=1)
+        if self._gpu:
+            self._gpu.discard(self)
         self._proc = None
         self.in_q = None
         self.out_q = None
@@ -250,16 +265,18 @@ class _ModelLane:
         """다음 start/respawn 직후 frame보다 먼저 적용할 제어 상태."""
         self._initial_control = message
 
-    def flush(self) -> int:
+    def flush(self, blocked: set[str]) -> int:
         """round-robin pending을 IPC queue로 이동. queue가 차면 최신값을 parent에 보존한다."""
-        if self.in_q is None:
+        # 모델 로딩 중에는 오래된 프레임을 쌓지 않고 소스별 최신 한 장만 남긴다.
+        if self.in_q is None or (self._ready is not None and not self._ready.is_set()):
             return 0
         flushed = 0
-        while True:
-            with self._pending_lock:
-                if not self._pending:
-                    break
-                source_id, request = next(iter(self._pending.items()))
+        with self._pending_lock:
+            for source_id in list(self._pending):
+                # 결과 큐가 있어야 완료를 기다릴 수 있다.
+                if self.out_q is not None and source_id in blocked:
+                    continue
+                request = self._pending[source_id]
                 try:
                     self.in_q.put_nowait(request)
                 except queue.Full:
@@ -267,7 +284,7 @@ class _ModelLane:
                 except (OSError, ValueError):
                     break
                 self._pending.pop(source_id, None)
-            flushed += 1
+                flushed += 1
         return flushed
 
     def drain(self) -> list[InferenceResult]:
@@ -328,6 +345,11 @@ class InferenceWorker:
         )
         self.device = device or os.getenv("YOLO_DEVICE") or None
         self._ctx = mp.get_context("spawn")
+        self._gpu = None
+        if self.device != "cpu" and (platform.node().partition(".")[0] == "deepi-a6000" or os.getenv("HARNESS_PINNED_GPU")):
+            import runpy
+
+            self._gpu = runpy.run_path("/home/kim/harness/engine/host.py")["GpuPool"](self._ctx)
         self._pool_lock = threading.RLock()
         self._lanes: dict[str, _ModelLane] = {}
         self._desired_models: set[str] = {self.model_name}
@@ -355,6 +377,7 @@ class InferenceWorker:
             self._engine,
             model_name,
             self.device,
+            gpu=self._gpu,
             batch_max=self._BATCH_MAX,
             batch_timeout_sec=self._BATCH_TIMEOUT_SEC,
             min_imgsz=config.INFERENCE_IMGSZ_STAGES[0],
@@ -426,6 +449,11 @@ class InferenceWorker:
                 for name in list(self._lanes)
                 if name not in desired
             ]
+            if stale:
+                with self._aggregate_lock:
+                    for key, aggregate in list(self._aggregates.items()):
+                        if not aggregate.expected_models.issubset(desired):
+                            self._remove_aggregate_locked(key)
         for lane in stale:
             lane.stop()
         duty_lock = getattr(self, "_duty_lock", None)
@@ -527,8 +555,13 @@ class InferenceWorker:
 
     def flush_pending(self) -> int:
         with self._pool_lock:
-            lanes = list(self._lanes.values())
-        return sum(lane.flush() for lane in lanes)
+            # pending 자신 외에 같은 소스의 미완료 요청이 있으면 최신 한 장만 대기한다.
+            with self._aggregate_lock:
+                blocked = {
+                    sid for sid, ids in self._aggregate_ids_by_source.items()
+                    if len(ids) > 1
+                }
+            return sum(lane.flush(blocked) for lane in self._lanes.values())
 
     def _collect_lane_results(self) -> list[InferenceResult]:
         with self._pool_lock:
@@ -568,7 +601,6 @@ class InferenceWorker:
         return max(0.0, min(1.0, 1.0 - idle_union))
 
     def drain_results(self) -> list[InferenceResult]:
-        self.flush_pending()
         partials = self._collect_lane_results()
         for partial in partials:
             self._observe_lane_duty(partial)
@@ -605,6 +637,7 @@ class InferenceWorker:
             self._ready_results.extend(completed)
             ready = list(self._ready_results)
             self._ready_results.clear()
+        self.flush_pending()
         return ready
 
     def get_result(self, timeout: float = 0.0) -> Optional[InferenceResult]:
@@ -728,7 +761,7 @@ class InferenceWorker:
             "enabled": self._enabled,
             "model": self.model_name,
             "conf_threshold": self.conf_threshold,
-            "device": self.device or "auto",
+            "device": (self._gpu.status if self._gpu else "") or self.device or "auto",
             "engine": self._engine,
         }
 
@@ -793,9 +826,17 @@ def _model_worker_main(
     batch_max: int,
     batch_timeout_sec: float,
     min_imgsz: int,
+    ready=None,
+    gpu_uuid=None,
 ) -> None:
     """모델 하나를 로드해 source frame을 micro-batch하는 subprocess entry."""
     config.setup_logging()
+    if gpu_uuid is not None:
+        import runpy
+
+        if not runpy.run_path("/home/kim/harness/engine/host.py")["bind_gpu"](gpu_uuid, stop_event):
+            return
+        device_override = "cuda:0"
     import torch
     from app.inference import adapters
 
@@ -810,7 +851,7 @@ def _model_worker_main(
     try:
         session = adapters.create(engine, model_name, device)
     except Exception as exc:
-        if device.startswith("cuda") and _is_cuda_oom(exc):
+        if gpu_uuid is None and device.startswith("cuda") and _is_cuda_oom(exc):
             worker_logger.warning("Model load CUDA OOM, CPU fallback: %s", model_name)
             torch.cuda.empty_cache()
             device = "cpu"
@@ -823,6 +864,8 @@ def _model_worker_main(
             worker_logger.exception("Model load failed: %s", model_name)
             return
     honors_imgsz = adapters.honors_imgsz(engine)
+    if ready is not None:
+        ready.set()
 
     measured = False
     idle_started = time.perf_counter()
@@ -896,6 +939,9 @@ def _model_worker_main(
                         for item in retried
                     ]
 
+            if gpu_uuid is not None:
+                worker_logger.exception("CUDA OOM at minimum imgsz: %s", model_name)
+                return []
             if device.startswith("cuda"):
                 worker_logger.error(
                     "CUDA OOM at minimum imgsz=%d; model lane CPU fallback: %s",

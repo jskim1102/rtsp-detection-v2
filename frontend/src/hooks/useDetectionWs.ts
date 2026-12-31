@@ -25,6 +25,7 @@ export interface DetectionStream {
   frameH: number;
   captureTs: number | null;
   detFps: number;
+  status: string;
 }
 
 export function useDetectionWs(streamKey: string, active: boolean): DetectionStream {
@@ -33,6 +34,7 @@ export function useDetectionWs(streamKey: string, active: boolean): DetectionStr
   const [captureTs, setCaptureTs] = useState<number | null>(null);
   // detection 메시지 도착률(det fps) — 추론 ON 일 때만 백엔드가 메시지를 보냄(OFF=0).
   const [detFps, setDetFps] = useState(0);
+  const [status, setStatus] = useState("");
   // 최근 도착 타임스탬프(performance.now()) 윈도우 — 렌더 무관하게 ref 로 관리.
   const detArrivalsRef = useRef<number[]>([]);
 
@@ -43,12 +45,14 @@ export function useDetectionWs(streamKey: string, active: boolean): DetectionStr
       setCaptureTs(null);
       detArrivalsRef.current = [];
       setDetFps(0);
+      setStatus("");
       return;
     }
 
     let unmounted = false;
     let reconnectTimer: number | null = null;
     let ws: WebSocket | null = null;
+    let waitingSince = performance.now();
 
     // det fps 갱신: 윈도우 밖 타임스탬프를 버리고 (윈도우 내 개수)/(윈도우초) 계산.
     const detFpsTimer = window.setInterval(() => {
@@ -57,13 +61,21 @@ export function useDetectionWs(streamKey: string, active: boolean): DetectionStr
       const arr = detArrivalsRef.current.filter((t) => t >= cutoff);
       detArrivalsRef.current = arr;
       setDetFps(arr.length / (DET_FPS_WINDOW_MS / 1000));
+      if (!arr.length && ws?.readyState === WebSocket.OPEN) {
+        const seconds = Math.floor((performance.now() - waitingSince) / 1000);
+        setStatus(`${seconds < 20 ? "추론 준비 중" : "결과 수신 지연"} · ${seconds}초`);
+      }
     }, 1000);
     // 같은 출처의 프록시로 붙는다 — 스킴은 화면 주소를 따른다(https → wss, http → ws).
     const wsUrl = sameOriginWsUrl(`/api/ipcams/${streamKey}/ws`);
 
     const connect = () => {
       if (unmounted) return;
+      setStatus("추론 연결 중");
       ws = new WebSocket(wsUrl);
+      ws.onopen = () => {
+        if (!unmounted) setStatus("추론 준비 중");
+      };
 
       ws.onmessage = (event: MessageEvent) => {
         if (unmounted) return;
@@ -71,9 +83,11 @@ export function useDetectionWs(streamKey: string, active: boolean): DetectionStr
         if (typeof event.data !== "string") return;
         try {
           const msg = JSON.parse(event.data);
-          if (msg.type === "detections") {
+          if (msg.type === "detections" && Array.isArray(msg.items)) {
             // 도착 시각 기록 → det fps 측정(추론 ON 일 때만 메시지가 옴).
-            detArrivalsRef.current.push(performance.now());
+            if (!detArrivalsRef.current.length) setStatus("");
+            waitingSince = performance.now();
+            detArrivalsRef.current.push(waitingSince);
             setItems((msg.items ?? []) as Detection[]);
             setCaptureTs(typeof msg.timestamp === "number" ? msg.timestamp : null);
             // frame{w,h} 동봉 시 갱신(SEAM). 없으면 0 유지 → BboxOverlay identity.
@@ -88,6 +102,11 @@ export function useDetectionWs(streamKey: string, active: boolean): DetectionStr
 
       ws.onclose = () => {
         if (unmounted) return;
+        setStatus("추론 재연결 중");
+        setItems([]);
+        setCaptureTs(null);
+        detArrivalsRef.current = [];
+        setDetFps(0);
         reconnectTimer = window.setTimeout(connect, RECONNECT_DELAY);
       };
 
@@ -109,5 +128,5 @@ export function useDetectionWs(streamKey: string, active: boolean): DetectionStr
     };
   }, [streamKey, active]);
 
-  return { items, frameW: frame.w, frameH: frame.h, captureTs, detFps };
+  return { items, frameW: frame.w, frameH: frame.h, captureTs, detFps, status };
 }

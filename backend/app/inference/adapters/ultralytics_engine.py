@@ -101,7 +101,7 @@ class UltralyticsSession:
             frames,
             conf=conf,
             imgsz=imgsz,
-            device=self._device,
+            device=None if self._device.startswith("cuda") and os.getenv("CUDA_VISIBLE_DEVICES", "").startswith("GPU-") else self._device,
             verbose=False,
         )
         if len(predictions) != len(frames):

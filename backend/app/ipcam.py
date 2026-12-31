@@ -446,12 +446,16 @@ def get_ipcam_inference(stream_key: str) -> dict:
 def set_ipcam_inference(stream_key: str, body: PerSourceInferenceUpdate) -> dict:
     """카메라별 추론 설정 부분 업데이트 (enabled / conf_threshold / models). `[]`=추론 안 함."""
     sid = _source_id(stream_key)
-    if body.enabled is not None:
-        stream_manager.set_source_inference_enabled(sid, body.enabled)
+    # 이전 엔진의 모델을 보낸 요청이 ON 상태만 남기지 않도록 먼저 검증한다.
+    if body.models is not None:
+        try:
+            stream_manager.set_source_models(sid, body.models)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if body.conf_threshold is not None:
         stream_manager.set_source_conf_threshold(sid, body.conf_threshold)
-    if body.models is not None:
-        stream_manager.set_source_models(sid, body.models)
+    if body.enabled is not None:
+        stream_manager.set_source_inference_enabled(sid, body.enabled)
     return _build_inference_state(sid)
 
 

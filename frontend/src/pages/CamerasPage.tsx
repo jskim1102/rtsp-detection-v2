@@ -45,6 +45,11 @@ interface Props {
   spec: EngineSpec;
 }
 
+function sameModels(saved: unknown, selected: string[]) {
+  return Array.isArray(saved) && saved.length === selected.length &&
+    selected.every((name) => saved.includes(name));
+}
+
 export default function CamerasPage({ engine, spec }: Props) {
   const [cams, setCams] = useState<Cam[]>([]);
   const [stats, setStats] = useState<Record<string, Stat>>({});
@@ -64,6 +69,7 @@ export default function CamerasPage({ engine, spec }: Props) {
     DEFAULT_GPU_UTIL_TARGET_PCT
   );
   const [gpuUtilDutyPct, setGpuUtilDutyPct] = useState(0);
+  const [gpuDevice, setGpuDevice] = useState("");
   const gpuUtilUpdaterRef = useRef<GpuUtilTargetUpdater | null>(null);
   const gpuUtilInitialTargetGateRef = useRef<GpuUtilInitialTargetGate | null>(
     null
@@ -75,6 +81,7 @@ export default function CamerasPage({ engine, spec }: Props) {
   // ── detection 추론 컨트롤 (deepeye IpcamPage 차용, react-router 제외) ──
   // 카메라별 추론 ON/OFF.
   const [enabled, setEnabled] = useState<Record<string, boolean>>({});
+  const [toggling, setToggling] = useState<Record<string, boolean>>({});
   // 카메라별 conf fallback (모델 설정 모달의 기본값).
   const [confs, setConfs] = useState<Record<string, number>>({});
   // 카메라별 선택 모델 목록. null=미설정 / []=추론안함 / [m..]=활성.
@@ -161,8 +168,9 @@ export default function CamerasPage({ engine, spec }: Props) {
       try {
         const response = await fetch(`/api/inference/config`);
         if (!response.ok) return;
-        const rawConfig = (await response.json()) as Partial<GpuUtilConfigStatus>;
+        const rawConfig = (await response.json()) as Partial<GpuUtilConfigStatus> & { device?: string };
         if (cancelled) return;
+        setGpuDevice(rawConfig.device?.startsWith("GPU ") ? rawConfig.device : "");
         const config = normalizeGpuUtilConfig(
           rawConfig,
           DEFAULT_GPU_UTIL_TARGET_PCT / 100
@@ -230,13 +238,17 @@ export default function CamerasPage({ engine, spec }: Props) {
         cams.map(async (cam) => {
           try {
             const r = await fetch(`/api/ipcams/${cam.stream_key}/inference`);
+            if (!r.ok) throw new Error();
             const data = await r.json();
+            if (typeof data?.enabled !== "boolean" || !(data.models === null ||
+                (Array.isArray(data.models) && data.models.every((name: string) => spec.presets.includes(name))))) {
+              throw new Error();
+            }
             return [cam.stream_key, data] as const;
           } catch {
-            return [
-              cam.stream_key,
-              { enabled: true, conf_threshold: null, models: null },
-            ] as const;
+            // 조회 실패를 미설정으로 처리하면 초기화 PUT이 사용자의 선택을 지운다.
+            if (!cancelled) setError("추론 설정을 불러오지 못했습니다.");
+            return [cam.stream_key, { enabled: false, conf_threshold: null, models: [] }] as const;
           }
         })
       );
@@ -246,10 +258,6 @@ export default function CamerasPage({ engine, spec }: Props) {
         const en = !!v.enabled && modelsArr.length > 0;
         return [k, { enabled: en, conf: v.conf_threshold ?? DEFAULT_CONF, models: modelsArr }] as const;
       });
-      setEnabled(Object.fromEntries(normalized.map(([k, v]) => [k, v.enabled])));
-      setConfs(Object.fromEntries(normalized.map(([k, v]) => [k, v.conf])));
-      setModelsByCam(Object.fromEntries(normalized.map(([k, v]) => [k, v.models])));
-
       // backend state 와 normalize 결과가 다르면 즉시 PUT 으로 동기화.
       await Promise.all(
         results.map(([k, v]) => {
@@ -268,12 +276,16 @@ export default function CamerasPage({ engine, spec }: Props) {
           }).catch(() => {});
         })
       );
+      if (cancelled) return;
+      setEnabled(Object.fromEntries(normalized.map(([k, v]) => [k, v.enabled])));
+      setConfs(Object.fromEntries(normalized.map(([k, v]) => [k, v.conf])));
+      setModelsByCam(Object.fromEntries(normalized.map(([k, v]) => [k, v.models])));
     }
     fetchAll();
     return () => {
       cancelled = true;
     };
-  }, [cams, engine]);
+  }, [cams, engine, spec]);
 
   const online = cams.filter((c) => stats[c.stream_key]?.active).length;
   const atCap = cams.length >= maxIpcams;
@@ -287,36 +299,47 @@ export default function CamerasPage({ engine, spec }: Props) {
   }, []);
 
   const toggleInference = async (streamKey: string, on: boolean) => {
-    setEnabled((prev) => ({ ...prev, [streamKey]: on })); // 낙관적 업데이트
+    const models = modelsByCam[streamKey];
+    if (toggling[streamKey] || (on && !models?.length)) return;
+    setToggling((prev) => ({ ...prev, [streamKey]: true }));
     try {
       const r = await fetch(`/api/ipcams/${streamKey}/inference`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: on }),
+        // 모델 선택 PUT과 순서가 바뀌어도 서버가 선택을 확인한 뒤 검출 WS를 연다.
+        body: JSON.stringify(on ? { enabled: true, models } : { enabled: false }),
       });
+      if (!r.ok) throw new Error();
       const data = await r.json();
-      setEnabled((prev) => ({ ...prev, [streamKey]: !!data.enabled }));
+      if (data.enabled !== on || (on && !sameModels(data.models, models ?? []))) throw new Error();
+      setError("");
+      setEnabled((prev) => ({ ...prev, [streamKey]: on }));
     } catch {
-      setEnabled((prev) => ({ ...prev, [streamKey]: !on }));
+      setError("추론 설정을 저장하지 못했습니다.");
+    } finally {
+      setToggling((prev) => ({ ...prev, [streamKey]: false }));
     }
   };
 
   const handleModelsChange = async (streamKey: string, list: string[]) => {
-    setModelsByCam((prev) => ({ ...prev, [streamKey]: list })); // 낙관적
-    // UX 규칙: 모델이 모두 해제되면 추론도 자동 OFF (ON+빈 모델 조합 방지).
-    const body: Record<string, unknown> = { models: list };
-    if (list.length === 0 && (enabled[streamKey] ?? false)) {
-      setEnabled((prev) => ({ ...prev, [streamKey]: false }));
-      body.enabled = false;
-    }
+    if (toggling[streamKey]) return;
+    setToggling((prev) => ({ ...prev, [streamKey]: true }));
     try {
-      await fetch(`/api/ipcams/${streamKey}/inference`, {
+      const r = await fetch(`/api/ipcams/${streamKey}/inference`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        body: JSON.stringify(list.length ? { models: list } : { models: [], enabled: false }),
       });
+      if (!r.ok) throw new Error();
+      const data = await r.json();
+      if (!sameModels(data.models, list)) throw new Error();
+      setModelsByCam((prev) => ({ ...prev, [streamKey]: list }));
+      setEnabled((prev) => ({ ...prev, [streamKey]: data.enabled && list.length > 0 }));
+      setError("");
     } catch {
-      /* ignore */
+      setError("모델 선택을 저장하지 못했습니다.");
+    } finally {
+      setToggling((prev) => ({ ...prev, [streamKey]: false }));
     }
   };
 
@@ -478,14 +501,18 @@ export default function CamerasPage({ engine, spec }: Props) {
                 </td>
                 <td>{active && fps[cam.stream_key] != null
                   ? `${fps[cam.stream_key].toFixed(1)}${
-                      inferenceActive[cam.stream_key] && detFps[cam.stream_key] != null && detFps[cam.stream_key] > 0
-                        ? ` (${detFps[cam.stream_key].toFixed(1)})`
-                        : ""}`
+                      !inferenceActive[cam.stream_key] ? ""
+                        : detFps[cam.stream_key] > 0 ? ` (${detFps[cam.stream_key].toFixed(1)})`
+                        : " (준비 중)"}`
                   : "—"}</td>
                 <td>
                   {/* 모델 선택 → 모델 설정 → 추론 토글 (deepeye 컨트롤 순서) */}
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <button onClick={() => setModalCamKey(cam.stream_key)} title={modelText}>
+                    <button
+                      onClick={() => setModalCamKey(cam.stream_key)}
+                      title={modelText}
+                      disabled={modelsByCam[cam.stream_key] === undefined || toggling[cam.stream_key]}
+                    >
                       모델{hasModels ? ` (${sel.length})` : ""}
                     </button>
                     <button
@@ -497,7 +524,7 @@ export default function CamerasPage({ engine, spec }: Props) {
                     <SegmentedToggle
                       enabled={camEnabled}
                       onChange={(on) => toggleInference(cam.stream_key, on)}
-                      disabled={!hasModels}
+                      disabled={!hasModels || toggling[cam.stream_key]}
                     />
                   </div>
                 </td>
@@ -550,7 +577,7 @@ export default function CamerasPage({ engine, spec }: Props) {
           <output htmlFor="gpu-util-target">{gpuUtilTargetPct}%</output>
         </div>
         <div className="gpu-util-duty" aria-live="polite">
-          <span>현재 측정</span>
+          <span>{gpuDevice || "현재 측정"}</span>
           <strong>{gpuUtilDutyPct.toFixed(0)}%</strong>
         </div>
       </section>
@@ -582,6 +609,7 @@ export default function CamerasPage({ engine, spec }: Props) {
           cameraName={cams.find((c) => c.stream_key === modalCamKey)?.name ?? "카메라"}
           engine={engine}
           selected={modelsByCam[modalCamKey] ?? []}
+          saving={toggling[modalCamKey]}
           onSelectedChange={(list) => handleModelsChange(modalCamKey, list)}
         />
       )}

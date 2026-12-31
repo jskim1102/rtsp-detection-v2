@@ -22,6 +22,7 @@ interface Props {
   engine: string;
   // 현재 선택된 모델 목록 (즉시 갱신 받기 위해 부모에서 관리)
   selected: string[];
+  saving: boolean;
   onSelectedChange: (models: string[]) => void;
 }
 
@@ -37,6 +38,7 @@ function ModelManagerModal({
   cameraName,
   engine,
   selected,
+  saving,
   onSelectedChange,
 }: Props) {
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -80,6 +82,7 @@ function ModelManagerModal({
             <ModelRow
               key={m.name}
               checked={selected.includes(m.name)}
+              disabled={saving}
               onToggle={() => toggle(m.name)}
               primaryText={m.name}
               secondaryText={PRESET_LABELS[m.name] ?? "(preset)"}
@@ -94,19 +97,21 @@ function ModelManagerModal({
 }
 
 interface RowProps {
+  disabled: boolean;
   checked: boolean;
   onToggle: () => void;
   primaryText: string;
   secondaryText?: string;
 }
 
-function ModelRow({ checked, onToggle, primaryText, secondaryText }: RowProps) {
+function ModelRow({ checked, disabled, onToggle, primaryText, secondaryText }: RowProps) {
   return (
     <li style={styles.row}>
       <label style={styles.rowLabel}>
         <input
           type="checkbox"
           checked={checked}
+          disabled={disabled}
           onChange={onToggle}
           style={styles.checkbox}
         />

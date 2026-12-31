@@ -101,6 +101,7 @@ def test_start_after_stop_restarts_desired_lanes():
 
 def test_model_lane_respawn_recreates_queues():
     lane = object.__new__(_ModelLane)
+    lane._gpu = None
     lane.engine = "yolo26"
     lane.model_name = "yolo26n.pt"
     lane.device = None

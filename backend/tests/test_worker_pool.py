@@ -187,3 +187,53 @@ def test_oom_lower_stage_result_is_rescaled_to_request_coordinates():
     assert _next_lower_imgsz(640, 320) == 512
     assert _next_lower_imgsz(512, 320) == 416
     assert _next_lower_imgsz(320, 320) == 320
+
+
+def test_slow_inference_preserves_inflight_results_and_only_latest_pending(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr("app.inference.worker.time.monotonic", lambda: now)
+    worker = InferenceWorker(engine="rfdetr")
+    lane = worker._make_lane(worker.model_name)
+    lane.in_q = queue.Queue()
+    lane.out_q = queue.Queue()
+    worker._lanes[worker.model_name] = lane
+    frame = np.zeros((2, 4, 3), dtype=np.uint8)
+
+    # 30fps 입력 중 RF-DETR 첫 결과가 330ms 뒤에 도착한다.
+    for _ in range(10):
+        assert worker.submit(FrameRequest("slow", frame, now))
+        assert worker.drain_results() == []
+        now += 0.033
+    first = lane.in_q.get_nowait()
+    assert worker.submit(FrameRequest("fast", frame, now))
+    worker.flush_pending()
+    assert lane.in_q.get_nowait().source_id == "fast"
+    assert lane.in_q.empty()
+    lane.out_q.put_nowait(InferenceResult(
+        "slow", first.timestamp, model=worker.model_name, request_id=first.request_id,
+        infer_ms=330.0,
+    ))
+    results = worker.drain_results()
+    assert [item.request_id for item in results] == [1]
+    assert lane.in_q.get_nowait().request_id == 10
+    assert lane.in_q.empty()
+
+
+def test_warming_lane_only_sends_latest_frame_and_restart_does_not_wait():
+    worker = InferenceWorker(engine="rfdetr")
+    lane = worker._make_lane(worker.model_name)
+    lane.in_q = queue.Queue()
+    lane.out_q = queue.Queue()
+    lane._ready = threading.Event()
+    worker._lanes[worker.model_name] = lane
+    frame = np.zeros((2, 4, 3), dtype=np.uint8)
+    for i in range(15):
+        assert worker.submit(FrameRequest("cam", frame, float(i)))
+        worker.drain_results()
+    assert lane.in_q.empty()
+    lane._ready.set()
+    worker.flush_pending()
+    assert lane.in_q.get_nowait().timestamp == 14.0
+    assert lane.in_q.empty()
+    worker.configure_models(set())
+    assert not worker._aggregate_ids_by_source
